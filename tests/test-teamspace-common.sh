@@ -107,6 +107,34 @@ broken_file="$TMPDIR/broken_markers"
 printf '# BEGIN TEAMSPACE MANAGED\n[profile orphan]\n' > "$broken_file"
 assert_rc "missing END marker fails loudly" 1 ts_managed_extract "$broken_file"
 
+# ts_managed_extract must emit zero bytes on stdout when END marker is missing
+broken_stdout="$TMPDIR/broken_extract_stdout"
+broken_rc=0
+ts_managed_extract "$broken_file" >"$broken_stdout" 2>/dev/null || broken_rc=$?
+assert_eq "missing END marker returns 1" "1" "$broken_rc"
+assert_eq "missing END marker emits zero bytes on stdout" "0" "$(wc -c < "$broken_stdout" | tr -d '[:space:]')"
+assert_rc "ts_list_managed_profiles propagates malformed marker error" 1 ts_list_managed_profiles "$broken_file"
+assert_rc "ts_extract_aws_profile_field propagates malformed marker error" 1 ts_extract_aws_profile_field "orphan" "sso_account_id" "$broken_file"
+assert_rc "ts_extract_ssh_hosts_for_profile propagates malformed marker error" 1 ts_extract_ssh_hosts_for_profile "orphan" "$broken_file"
+
+# ts_extract_aws_profile_field on a >128KB managed block must not trigger SIGPIPE on early match
+large_aws="$TMPDIR/aws_large"
+{
+  printf '# BEGIN TEAMSPACE MANAGED\n'
+  printf '[profile first]\n'
+  printf 'sso_account_id = 123456789012\n'
+  awk 'BEGIN { for (i = 1; i <= 2500; i++) printf "# padding line %05d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i }'
+  printf '# END TEAMSPACE MANAGED\n'
+} > "$large_aws"
+large_bytes="$(wc -c < "$large_aws" | tr -d '[:space:]')"
+assert_eq "large managed block test fixture exceeds 128KB" "1" "$(( large_bytes > 131072 ? 1 : 0 ))"
+large_stderr="$TMPDIR/large_stderr"
+large_rc=0
+large_acct="$(ts_extract_aws_profile_field "first" "sso_account_id" "$large_aws" 2>"$large_stderr")" || large_rc=$?
+assert_eq "large managed block field extraction returns 0 without SIGPIPE" "0" "$large_rc"
+assert_eq "large managed block field extraction returns first match" "123456789012" "$large_acct"
+assert_eq "large managed block field extraction emits no stderr" "0" "$(wc -c < "$large_stderr" | tr -d '[:space:]')"
+
 # ts_managed_replace preserves outside content, enforces 0600 under umask 0002, and rejects missing markers
 (
   umask 0002
@@ -120,6 +148,22 @@ assert_rc "missing END marker fails loudly" 1 ts_managed_extract "$broken_file"
 ) && assert_eq "managed replace updates block and enforces 0600" "0" "0" || assert_eq "managed replace updates block and enforces 0600" "0" "1"
 
 assert_rc "managed replace fails on missing END marker" 1 ts_managed_replace "$broken_file" "$TMPDIR/managed_replace_content" 0600
+
+# ts_managed_replace with missing or unreadable content_file fails non-zero and leaves target intact
+intact_target="$TMPDIR/managed_replace_intact"
+intact_orig=$'before\n# BEGIN TEAMSPACE MANAGED\nkeep-me\n# END TEAMSPACE MANAGED\nafter'
+printf '%s\n' "$intact_orig" > "$intact_target"
+assert_rc "managed replace fails on missing content_file" 1 ts_managed_replace "$intact_target" "$TMPDIR/does_not_exist" 0600
+assert_eq "managed replace leaves target intact when content_file is missing" "$intact_orig" "$(cat "$intact_target")"
+
+unreadable_content="$TMPDIR/unreadable_content"
+printf 'should-not-write\n' > "$unreadable_content"
+chmod 000 "$unreadable_content"
+if [[ "$(id -u)" -ne 0 ]]; then
+  assert_rc "managed replace fails on unreadable content_file" 1 ts_managed_replace "$intact_target" "$unreadable_content" 0600
+  assert_eq "managed replace leaves target intact when content_file is unreadable" "$intact_orig" "$(cat "$intact_target")"
+fi
+chmod 600 "$unreadable_content"
 
 # 4. Stateful SSH block formatting, filtering & extraction
 formatted_block="$(ts_format_ssh_host_block "i-0000000000000001" "My Box" "foo.bar")"

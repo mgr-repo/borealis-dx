@@ -144,9 +144,12 @@ ts_managed_extract() {
       found_end = 1
       next
     }
-    in_block { print }
+    in_block { buf[++n] = $0 }
     END {
       if (bad || (found_begin && !found_end)) { exit 1 }
+      for (i = 1; i <= n; i++) {
+        print buf[i]
+      }
     }
   ' "$file" || rc=$?
   if (( rc != 0 )); then
@@ -159,6 +162,10 @@ ts_managed_replace() {
   local file="$1"
   local content_file="$2"
   local mode="${3:-0600}"
+  if [[ ! -r "$content_file" || -d "$content_file" ]]; then
+    echo "❌ Content file is missing or unreadable: $content_file" >&2
+    return 1
+  fi
   local dir tmp rc=0
   dir="$(dirname -- "$file")"
   tmp="$(mktemp "${dir}/.$(basename -- "$file").XXXXXX")"
@@ -168,10 +175,11 @@ ts_managed_replace() {
       if (found_begin) { bad = 1; exit 1 }
       found_begin = 1
       print
-      while ((getline l < cf) > 0) {
+      while ((r = (getline l < cf)) > 0) {
         sub(/\r$/, "", l)
         print l
       }
+      if (r < 0) { bad = 3; exit 3 }
       close(cf)
       skip = 1
       next
@@ -185,12 +193,17 @@ ts_managed_replace() {
     }
     !skip { print }
     END {
-      if (bad || !found_begin || !found_end) { exit 1 }
+      if (bad) { exit bad }
+      if (!found_begin || !found_end) { exit 1 }
     }
   ' "$file" > "$tmp" || rc=$?
   if (( rc != 0 )); then
     rm -f "$tmp"
-    echo "❌ Malformed or missing managed block markers in $file" >&2
+    if (( rc == 3 )); then
+      echo "❌ Failed to read content file: $content_file" >&2
+    else
+      echo "❌ Malformed or missing managed block markers in $file" >&2
+    fi
     return 1
   fi
   if ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$file"; then
@@ -202,14 +215,17 @@ ts_managed_replace() {
 ts_list_managed_profiles() {
   local aws_config="${1:-$TS_AWS_CONFIG}"
   [[ -f "$aws_config" ]] || return 0
-  ts_managed_extract "$aws_config" | awk '
+  local block
+  block="$(ts_managed_extract "$aws_config")" || return 1
+  [[ -n "$block" ]] || return 0
+  awk '
     /^\[profile[[:space:]]+[^][:space:]]+\][[:space:]]*$/ {
       p = $0
       sub(/^\[profile[[:space:]]+/, "", p)
       sub(/\][[:space:]]*$/, "", p)
       print p
     }
-  '
+  ' <<<"$block"
 }
 
 ts_extract_aws_profile_field() {
@@ -217,7 +233,10 @@ ts_extract_aws_profile_field() {
   local field="$2"
   local aws_config="${3:-$TS_AWS_CONFIG}"
   [[ -f "$aws_config" ]] || return 0
-  ts_managed_extract "$aws_config" | awk -v prof="$profile" -v fld="$field" '
+  local block
+  block="$(ts_managed_extract "$aws_config")" || return 1
+  [[ -n "$block" ]] || return 0
+  awk -v prof="$profile" -v fld="$field" '
     /^\[/ {
       in_sec = 0
       if ($0 ~ /^\[profile[[:space:]]+[^][:space:]]+\][[:space:]]*$/) {
@@ -241,7 +260,7 @@ ts_extract_aws_profile_field() {
         }
       }
     }
-  '
+  ' <<<"$block"
 }
 
 ts_format_ssh_host_block() {
@@ -332,7 +351,10 @@ ts_extract_ssh_hosts_for_profile() {
   local profile="$1"
   local ssh_config="${2:-$TS_SSH_CONFIG}"
   [[ -f "$ssh_config" ]] || return 0
-  ts_managed_extract "$ssh_config" | awk -v prof="$profile" '
+  local block
+  block="$(ts_managed_extract "$ssh_config")" || return 1
+  [[ -n "$block" ]] || return 0
+  awk -v prof="$profile" '
     function flush_entry() {
       if (host != "" && matched) {
         print host "\t" label
@@ -371,7 +393,7 @@ ts_extract_ssh_hosts_for_profile() {
       }
     }
     END { flush_entry() }
-  '
+  ' <<<"$block"
 }
 
 ts_list_ec2_instances() {
