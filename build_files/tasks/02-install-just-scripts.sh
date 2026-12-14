@@ -3,6 +3,7 @@
 set -ouex pipefail
 
 ### Install ujust recipes and helper scripts
+install -Dm0644 /ctx/files/ujust/firewall.just /usr/share/ublue-os/just/firewall.just
 install -Dm0644 /ctx/files/ujust/onedrive.just /usr/share/ublue-os/just/onedrive.just
 install -Dm0644 /ctx/files/ujust/ssh-key-agent.just /usr/share/ublue-os/just/ssh-key-agent.just
 install -Dm0644 /ctx/files/ujust/teamspace.just /usr/share/ublue-os/just/teamspace.just
@@ -11,6 +12,7 @@ install -Dm0644 /ctx/files/ujust/teamspace.just /usr/share/ublue-os/just/teamspa
 install -Dm0644 /ctx/files/ujust/60-custom.just /usr/share/ublue-os/just/60-custom.just
 
 # Install helper scripts for ujust recipes
+install -Dm0755 /ctx/files/scripts/firewall-rules-reset.sh /usr/share/ublue-os/just/scripts/firewall-rules-reset.sh
 install -Dm0755 /ctx/files/scripts/onedrive.sh /usr/share/ublue-os/just/scripts/onedrive.sh
 install -Dm0755 /ctx/files/scripts/ssh-key-agent.sh /usr/share/ublue-os/just/scripts/ssh-key-agent.sh
 install -Dm0755 /ctx/files/scripts/manage-teamspace-config.sh /usr/share/ublue-os/just/scripts/manage-teamspace-config.sh
