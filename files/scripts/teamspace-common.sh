@@ -9,7 +9,10 @@ fi
 [[ -n "${_TEAMSPACE_COMMON_LOADED:-}" ]] && return 0
 readonly _TEAMSPACE_COMMON_LOADED=1
 
+TS_AWS_CONFIG="${TS_AWS_CONFIG:-${HOME}/.aws/config}"
 TS_SSH_CONFIG="${TS_SSH_CONFIG:-${HOME}/.ssh/config}"
+TS_MARKER_BEGIN="# BEGIN TEAMSPACE MANAGED"
+TS_MARKER_END="# END TEAMSPACE MANAGED"
 
 ts_die() {
   echo "❌ $*" >&2
@@ -50,8 +53,342 @@ ts_normalize_split_domain() {
   printf '%s\n' "$d"
 }
 
+ts_validate_port() {
+  local port="${1:-}"
+  [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+}
+
+ts_validate_ipv4() {
+  local ip="${1:-}"
+  [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o1=$((10#${BASH_REMATCH[1]}))
+  local o2=$((10#${BASH_REMATCH[2]}))
+  local o3=$((10#${BASH_REMATCH[3]}))
+  local o4=$((10#${BASH_REMATCH[4]}))
+  (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 ))
+}
+
+ts_validate_cidr() {
+  local cidr="${1:-}"
+  [[ "$cidr" == */* ]] || return 1
+  local ip="${cidr%/*}"
+  local prefix="${cidr#*/}"
+  ts_validate_ipv4 "$ip" || return 1
+  [[ "$prefix" =~ ^[0-9]{1,2}$ ]] && (( 10#$prefix >= 0 && 10#$prefix <= 32 ))
+}
+
+ts_validate_hostname() {
+  local host="${1:-}"
+  [[ -n "$host" && ${#host} -le 253 ]] || return 1
+  if ts_validate_ipv4 "$host"; then
+    return 0
+  fi
+  [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$host" != *".."* ]]
+}
+
+ts_validate_profile_name() {
+  local name="${1:-}"
+  [[ -n "$name" && "$name" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+ts_validate_account_id() {
+  local id="${1:-}"
+  [[ "$id" =~ ^[0-9]{12}$ ]]
+}
+
+ts_validate_instance_id() {
+  local id="${1:-}"
+  [[ "$id" =~ ^i-[a-f0-9]{8,17}$ ]]
+}
+
 # ---------------------------------------------------------------------------
-# Parse ~/.ssh/config for Host entries starting with "i-"
+# Atomic config I/O, backups, managed-block editing, and stateful SSH/INI helpers
+# ---------------------------------------------------------------------------
+ts_atomic_write_file() {
+  local target="$1"
+  local src_file="$2"
+  local mode="${3:-0600}"
+  local dir base tmp
+  dir="$(dirname -- "$target")"
+  base="$(basename -- "$target")"
+  mkdir -p "$dir"
+  tmp="$(mktemp "${dir}/.${base}.XXXXXX")"
+  if ! cat "$src_file" > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+ts_backup_file() {
+  local file="$1"
+  local mode="${2:-0600}"
+  [[ -f "$file" ]] || return 0
+  install -m "$mode" "$file" "${file}.bak"
+}
+
+ts_managed_extract() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  local rc=0
+  awk -v b="$TS_MARKER_BEGIN" -v e="$TS_MARKER_END" '
+    { sub(/\r$/, "") }
+    $0 == b {
+      if (in_block || found_begin) { bad = 1; exit 1 }
+      in_block = 1
+      found_begin = 1
+      next
+    }
+    $0 == e {
+      if (!in_block) { bad = 1; exit 1 }
+      in_block = 0
+      found_end = 1
+      next
+    }
+    in_block { print }
+    END {
+      if (bad || (found_begin && !found_end)) { exit 1 }
+    }
+  ' "$file" || rc=$?
+  if (( rc != 0 )); then
+    echo "❌ Malformed managed block markers in $file" >&2
+    return 1
+  fi
+}
+
+ts_managed_replace() {
+  local file="$1"
+  local content_file="$2"
+  local mode="${3:-0600}"
+  local dir tmp rc=0
+  dir="$(dirname -- "$file")"
+  tmp="$(mktemp "${dir}/.$(basename -- "$file").XXXXXX")"
+  awk -v b="$TS_MARKER_BEGIN" -v e="$TS_MARKER_END" -v cf="$content_file" '
+    { sub(/\r$/, "") }
+    $0 == b {
+      if (found_begin) { bad = 1; exit 1 }
+      found_begin = 1
+      print
+      while ((getline l < cf) > 0) {
+        sub(/\r$/, "", l)
+        print l
+      }
+      close(cf)
+      skip = 1
+      next
+    }
+    $0 == e {
+      if (!skip) { bad = 1; exit 1 }
+      skip = 0
+      found_end = 1
+      print
+      next
+    }
+    !skip { print }
+    END {
+      if (bad || !found_begin || !found_end) { exit 1 }
+    }
+  ' "$file" > "$tmp" || rc=$?
+  if (( rc != 0 )); then
+    rm -f "$tmp"
+    echo "❌ Malformed or missing managed block markers in $file" >&2
+    return 1
+  fi
+  if ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+ts_list_managed_profiles() {
+  local aws_config="${1:-$TS_AWS_CONFIG}"
+  [[ -f "$aws_config" ]] || return 0
+  ts_managed_extract "$aws_config" | awk '
+    /^\[profile[[:space:]]+[^][:space:]]+\][[:space:]]*$/ {
+      p = $0
+      sub(/^\[profile[[:space:]]+/, "", p)
+      sub(/\][[:space:]]*$/, "", p)
+      print p
+    }
+  '
+}
+
+ts_extract_aws_profile_field() {
+  local profile="$1"
+  local field="$2"
+  local aws_config="${3:-$TS_AWS_CONFIG}"
+  [[ -f "$aws_config" ]] || return 0
+  ts_managed_extract "$aws_config" | awk -v prof="$profile" -v fld="$field" '
+    /^\[/ {
+      in_sec = 0
+      if ($0 ~ /^\[profile[[:space:]]+[^][:space:]]+\][[:space:]]*$/) {
+        p = $0
+        sub(/^\[profile[[:space:]]+/, "", p)
+        sub(/\][[:space:]]*$/, "", p)
+        in_sec = (p == prof)
+      }
+      next
+    }
+    in_sec {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (index(line, fld) == 1) {
+        rest = substr(line, length(fld) + 1)
+        if (rest ~ /^[[:space:]]*=/) {
+          sub(/^[[:space:]]*=[[:space:]]*/, "", rest)
+          sub(/[[:space:]]+$/, "", rest)
+          print rest
+          exit 0
+        }
+      }
+    }
+  '
+}
+
+ts_format_ssh_host_block() {
+  local instance_id="$1"
+  local label="$2"
+  local profile="$3"
+  printf '# %s\nHost %s\n    HostName %s\n    User ec2-user\n    ProxyCommand aws --profile %s ssm start-session --target %%h --document-name AWS-StartSSHSession --parameters portNumber=%%p\n\n' \
+    "$label" "$instance_id" "$instance_id" "$profile"
+}
+
+# Stateful Host-boundary filter reading stdin and printing every SSH block
+# whose ProxyCommand does NOT target --profile <profile>. Safe even when
+# adjacent Host blocks have no blank lines between them.
+ts_filter_ssh_blocks_without_profile() {
+  local profile="$1"
+  awk -v target="$profile" '
+    function block_matches_profile(lines, count,   i, line, p) {
+      for (i = 1; i <= count; i++) {
+        line = lines[i]
+        if (line ~ /^[[:space:]]*[Pp][Rr][Oo][Xx][Yy][Cc][Oo][Mm][Mm][Aa][Nn][Dd][[:space:]]/ && line ~ /--profile[[:space:]]+/) {
+          p = line
+          sub(/.*--profile[[:space:]]+/, "", p)
+          sub(/[[:space:]].*/, "", p)
+          if (p == target) return 1
+        }
+      }
+      return 0
+    }
+    function flush_block(   i) {
+      if (blk_len == 0) return
+      if (!block_matches_profile(blk, blk_len)) {
+        for (i = 1; i <= blk_len; i++) print blk[i]
+      }
+      blk_len = 0
+      delete blk
+    }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^[[:space:]]*$/) {
+        if (in_host) {
+          blk[++blk_len] = $0
+          flush_block()
+          in_host = 0
+        } else {
+          for (i = 1; i <= pre_len; i++) print pre[i]
+          pre_len = 0; delete pre
+          print $0
+        }
+        next
+      }
+      if ($0 ~ /^[[:space:]]*#/ && !in_host) {
+        pre[++pre_len] = $0
+        next
+      }
+      if ($0 ~ /^[[:space:]]*[Hh][Oo][Ss][Tt][[:space:]]+/) {
+        if (in_host) {
+          flush_block()
+        }
+        for (i = 1; i <= pre_len; i++) blk[++blk_len] = pre[i]
+        pre_len = 0; delete pre
+        blk[++blk_len] = $0
+        in_host = 1
+        next
+      }
+      if (in_host) {
+        if ($0 ~ /^[[:space:]]*#/) {
+          # Comment before next Host block (no blank line separator)
+          flush_block()
+          in_host = 0
+          pre[++pre_len] = $0
+        } else {
+          blk[++blk_len] = $0
+        }
+      } else {
+        for (i = 1; i <= pre_len; i++) print pre[i]
+        pre_len = 0; delete pre
+        print $0
+      }
+    }
+    END {
+      flush_block()
+      for (i = 1; i <= pre_len; i++) print pre[i]
+    }
+  '
+}
+
+ts_extract_ssh_hosts_for_profile() {
+  local profile="$1"
+  local ssh_config="${2:-$TS_SSH_CONFIG}"
+  [[ -f "$ssh_config" ]] || return 0
+  ts_managed_extract "$ssh_config" | awk -v prof="$profile" '
+    function flush_entry() {
+      if (host != "" && matched) {
+        print host "\t" label
+      }
+      host = ""; label = ""; matched = 0
+    }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^[[:space:]]*#/) {
+        if (host != "") flush_entry()
+        c = $0
+        sub(/^[[:space:]]*#[[:space:]]*/, "", c)
+        pending = c
+        next
+      }
+      if ($0 ~ /^[[:space:]]*$/) {
+        flush_entry()
+        pending = ""
+        next
+      }
+      if ($0 ~ /^[[:space:]]*[Hh][Oo][Ss][Tt][[:space:]]+/) {
+        flush_entry()
+        h = $0
+        sub(/^[[:space:]]*[Hh][Oo][Ss][Tt][[:space:]]+/, "", h)
+        sub(/[[:space:]]+$/, "", h)
+        host = h
+        label = pending
+        pending = ""
+        next
+      }
+      if (host != "" && $0 ~ /^[[:space:]]*[Pp][Rr][Oo][Xx][Yy][Cc][Oo][Mm][Mm][Aa][Nn][Dd][[:space:]]/ && $0 ~ /--profile[[:space:]]+/) {
+        p = $0
+        sub(/.*--profile[[:space:]]+/, "", p)
+        sub(/[[:space:]].*/, "", p)
+        if (p == prof) matched = 1
+      }
+    }
+    END { flush_entry() }
+  '
+}
+
+ts_list_ec2_instances() {
+  local profile="$1"
+  local region="${2:-}"
+  local -a cmd=(aws --profile "$profile" ec2 describe-instances
+    --filters "Name=instance-state-name,Values=running,stopped"
+    --query 'Reservations[*].Instances[*].[InstanceId, Tags[?Key==`Name`].Value|[0]]'
+    --output text)
+  [[ -n "$region" ]] && cmd+=(--region "$region")
+  "${cmd[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# Parse ~/.ssh/config for Teamspace EC2/SSM Host entries:
+#   - Host starting with "i-", OR
+#   - Friendly Host alias with HostName starting with "i-" and SSM ProxyCommand.
 # Populates parallel arrays:
 #   TS_ALL_HOSTS, TS_ALL_HOSTNAMES, TS_ALL_PROFILES, TS_ALL_USERS, TS_ALL_LABELS
 # ---------------------------------------------------------------------------
@@ -71,11 +408,12 @@ ts_load_ssh_hosts() {
   local current_profile=""
   local current_user="ec2-user"
   local current_label=""
+  local current_has_ssm=false
   local pending_comment=""
   local line trimmed host_val proxy_cmd profile_val
 
   _ts_flush_host() {
-    if [[ -n "$current_host" && "$current_host" =~ ^i- ]]; then
+    if [[ -n "$current_host" ]] && { [[ "$current_host" =~ ^i- ]] || { [[ "$current_hostname" =~ ^i- ]] && [[ "$current_has_ssm" == true ]]; }; }; then
       TS_ALL_HOSTS+=("$current_host")
       TS_ALL_HOSTNAMES+=("${current_hostname:-$current_host}")
       TS_ALL_PROFILES+=("$current_profile")
@@ -117,6 +455,7 @@ ts_load_ssh_hosts() {
       current_profile=""
       current_user="ec2-user"
       current_label="$pending_comment"
+      current_has_ssm=false
       pending_comment=""
     elif [[ -n "$current_host" ]]; then
       pending_comment=""
@@ -125,6 +464,9 @@ ts_load_ssh_hosts() {
         current_hostname="${current_hostname%"${current_hostname##*[![:space:]]}"}"
       elif [[ "$trimmed" =~ ^[Pp][Rr][Oo][Xx][Yy][Cc][Oo][Mm][Mm][Aa][Nn][Dd][[:space:]]+(.+)$ ]]; then
         proxy_cmd="${BASH_REMATCH[1]}"
+        if [[ "$proxy_cmd" == *"ssm start-session"* || "$proxy_cmd" == *"AWS-StartSSHSession"* ]]; then
+          current_has_ssm=true
+        fi
         if [[ "$proxy_cmd" =~ --profile[[:space:]]+([^[:space:]]+) ]]; then
           profile_val="${BASH_REMATCH[1]}"
           if [[ "$profile_val" != \$* ]]; then
@@ -320,12 +662,15 @@ ts_ensure_sso_session() {
       echo "$sts_output" >&2
       ts_die "AWS SSO login did not produce a usable session for profile '$profile'."
     fi
+  else
+    echo "$sts_output" >&2
+    ts_die "AWS credentials are missing, expired, or invalid for profile '$profile'."
   fi
 }
 
 ts_resolve_region() {
   local profile="$1"
-  TS_REGION="${AWS_REGION:-}"
+  TS_REGION="${2:-${AWS_REGION:-}}"
 
   if [[ -z "$TS_REGION" ]]; then
     TS_REGION="$(aws --profile "$profile" configure get region 2>/dev/null || true)"
@@ -347,7 +692,8 @@ ts_wait_for_ssm_online() {
   local max_wait="${4:-90}"
   local elapsed=0
   local interval=3
-  local status rc
+  local status rc warned_transient=false
+  local auth_err_re='ExpiredToken|UnrecognizedClientException|InvalidClientTokenId|AuthFailure|Unable to locate credentials|NoCredentials'
 
   echo "⏳ Waiting for SSM agent on $instance_id to become Online..."
   while (( elapsed < max_wait )); do
@@ -365,6 +711,12 @@ ts_wait_for_ssm_online() {
         ts_warn "Cannot check SSM status (AccessDenied); waiting 10s for instance boot..."
         sleep 10
         return 0
+      elif [[ "$status" =~ $auth_err_re ]]; then
+        echo "$status" >&2
+        ts_die "AWS credentials/authentication failed while checking SSM status for $instance_id (profile '$profile')."
+      elif [[ "$warned_transient" == false ]]; then
+        ts_warn "Transient error checking SSM status for $instance_id; retrying: $status"
+        warned_transient=true
       fi
     elif [[ "$status" == "Online" ]]; then
       echo "✅ SSM agent is Online."
