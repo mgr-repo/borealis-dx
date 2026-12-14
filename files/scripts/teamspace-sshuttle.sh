@@ -15,7 +15,7 @@ source "${SCRIPT_DIR}/teamspace-common.sh"
 
 readonly SPLIT_DNS_HELPER="${SCRIPT_DIR}/teamspace-split-dns.sh"
 readonly CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/teamspace-vpn/config"
-readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/teamspace-vpn.lock"
+readonly LOCK_FILE="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/teamspace-vpn.lock"
 readonly DNS_IFACE="ts-dns0"
 readonly DEFAULT_SPLIT_DOMAIN="*.boehringer.com"
 readonly FALLBACK_DNS_IP="100.64.250.53"
@@ -42,6 +42,7 @@ Options:
       --dns-ip <ip>        Override local split-DNS trigger IP (default: VPC base + 2)
       --to-ns <ip>         Override remote DNS server on EC2 (default: EC2 /etc/resolv.conf)
       --docker             Listen on 0.0.0.0:0 so Docker/Podman bridge containers can route
+                           (listener is reachable from all interfaces; trusted networks only)
   -N, --auto-nets          Also pass -N to sshuttle to import remote EC2 routes
   -m, --method <method>    sshuttle firewall method (default: nft, or auto)
   -v, --verbose            Increase sshuttle verbosity (repeatable)
@@ -105,12 +106,32 @@ _strip_quotes() {
   printf '%s' "$s"
 }
 
+_parse_bool() {
+  local key="$1" val="$2"
+  case "$val" in
+    true|false) printf '%s' "$val" ;;
+    *) ts_die "Invalid boolean value for ${key} in ${CONFIG_FILE}: '${val}' (expected: true or false)." ;;
+  esac
+}
+
 add_domains_from_string() {
   local raw="$1" item
-  raw="${raw//,/ }"
-  for item in $raw; do
-    DOMAINS+=("$item")
+  local -a parts=()
+  IFS=', ' read -r -a parts <<<"$raw"
+  for item in "${parts[@]+"${parts[@]}"}"; do
+    [[ -n "$item" ]] && DOMAINS+=("$item")
   done
+}
+
+append_unique() {
+  local -n _arr="$1"
+  local val="$2"
+  local item
+  [[ -n "$val" ]] || return 0
+  for item in "${_arr[@]+"${_arr[@]}"}"; do
+    [[ "$item" == "$val" ]] && return 0
+  done
+  _arr+=("$val")
 }
 
 load_config_file() {
@@ -132,9 +153,9 @@ load_config_file() {
       DNS_IP)    OPT_DNS_IP="$val" ;;
       TO_NS)     OPT_TO_NS="$val" ;;
       METHOD)    FIREWALL_METHOD="$val" ;;
-      DOCKER)    [[ "$val" == "true" ]] && DOCKER_MODE=true || DOCKER_MODE=false ;;
-      ONLY_VPC)  [[ "$val" == "true" ]] && ONLY_VPC=true || ONLY_VPC=false ;;
-      AUTO_NETS) [[ "$val" == "true" ]] && AUTO_NETS=true || AUTO_NETS=false ;;
+      DOCKER)    DOCKER_MODE="$(_parse_bool DOCKER "$val")" ;;
+      ONLY_VPC)  ONLY_VPC="$(_parse_bool ONLY_VPC "$val")" ;;
+      AUTO_NETS) AUTO_NETS="$(_parse_bool AUTO_NETS "$val")" ;;
       DOMAINS)
         if [[ -n "$val" ]]; then
           DOMAINS=()
@@ -238,6 +259,40 @@ if $DO_CLEANUP; then
 fi
 
 # ---------------------------------------------------------------------------
+# Upfront argument & config validation (fail before locking or calling AWS)
+# ---------------------------------------------------------------------------
+if [[ -n "$OPT_DNS_IP" ]]; then
+  ts_validate_ipv4 "$OPT_DNS_IP" || ts_die "Invalid --dns-ip IPv4 address: '$OPT_DNS_IP'"
+fi
+if [[ -n "$OPT_TO_NS" ]]; then
+  ts_validate_ipv4 "$OPT_TO_NS" || ts_die "Invalid --to-ns IPv4 address: '$OPT_TO_NS'"
+fi
+for cidr in "${EXTRA_SUBNETS[@]+"${EXTRA_SUBNETS[@]}"}"; do
+  ts_validate_cidr "$cidr" || ts_die "Invalid subnet CIDR: '$cidr'"
+done
+for cidr in "${EXTRA_EXCLUDES[@]+"${EXTRA_EXCLUDES[@]}"}"; do
+  ts_validate_cidr "$cidr" || ts_die "Invalid exclusion CIDR: '$cidr'"
+done
+if [[ -n "$FIREWALL_METHOD" ]]; then
+  case "$FIREWALL_METHOD" in
+    auto|nft|nat|tproxy) ;;
+    *) ts_die "Invalid firewall method '$FIREWALL_METHOD' (expected: auto, nft, nat, or tproxy)." ;;
+  esac
+fi
+
+# Normalize and validate split-DNS domains (e.g. "*.boehringer.com" -> "boehringer.com")
+declare -a NORMALIZED_DOMAINS=()
+declare -a ROUTING_DOMAINS=()
+if [[ "$DNS_MODE" == "split" ]]; then
+  for d in "${DOMAINS[@]+"${DOMAINS[@]}"}"; do
+    norm="$(ts_normalize_split_domain "$d")" || ts_die "Invalid split-DNS domain: '$d'"
+    append_unique NORMALIZED_DOMAINS "$norm"
+    append_unique ROUTING_DOMAINS "~${norm}"
+  done
+  [[ ${#NORMALIZED_DOMAINS[@]} -gt 0 ]] || ts_die "At least one split-DNS domain is required (or pass --all-dns / --no-dns)."
+fi
+
+# ---------------------------------------------------------------------------
 # Safety & dependency checks
 # ---------------------------------------------------------------------------
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
@@ -273,12 +328,14 @@ fi
 # ---------------------------------------------------------------------------
 LOCK_FD=""
 if ! $DRY_RUN && command -v flock >/dev/null 2>&1; then
-  exec {LOCK_FD}>"$LOCK_FILE"
+  mkdir -p -m 0700 -- "$(dirname -- "$LOCK_FILE")"
+  exec {LOCK_FD}>>"$LOCK_FILE"
   if ! flock -n "$LOCK_FD"; then
     existing_pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
     ts_die "Another $(basename "$0") instance is already running${existing_pid:+ (PID $existing_pid)}. Stop it first."
   fi
-  printf '%s\n' "$$" >&"$LOCK_FD"
+  : > "$LOCK_FILE"
+  printf '%s\n' "$$" > "$LOCK_FILE"
 fi
 
 # ---------------------------------------------------------------------------
@@ -289,20 +346,6 @@ ts_ensure_sso_session "$TS_PROFILE"
 ts_resolve_region "$TS_PROFILE"
 ts_ensure_instance_running "$TS_PROFILE" "$TS_REGION" "$TS_INSTANCE_REF"
 ts_discover_vpc_network "$TS_PROFILE" "$TS_REGION" "${TS_VPC_ID:-}"
-
-# ---------------------------------------------------------------------------
-# Helper: deduplicate array entries while preserving order
-# ---------------------------------------------------------------------------
-append_unique() {
-  local -n _arr="$1"
-  local val="$2"
-  local item
-  [[ -n "$val" ]] || return 0
-  for item in "${_arr[@]+"${_arr[@]}"}"; do
-    [[ "$item" == "$val" ]] && return 0
-  done
-  _arr+=("$val")
-}
 
 # ---------------------------------------------------------------------------
 # Build routed subnets and local exclusions
@@ -334,6 +377,8 @@ if [[ "$DNS_MODE" == "split" ]]; then
     DNS_TRIGGER_IP="$FALLBACK_DNS_IP"
     ts_warn "Could not discover VPC DNS IP via ec2:DescribeVpcs; using fallback trigger IP ${DNS_TRIGGER_IP}."
   fi
+  # Ensure DNS_TRIGGER_IP/32 is routed so TCP/53 fallback works (including fallback IP and --only-vpc).
+  append_unique ROUTED_SUBNETS "${DNS_TRIGGER_IP}/32"
 fi
 
 # Auto-exclude all local IPv4 link subnets (LAN, Docker/Podman bridges, etc.)
@@ -350,18 +395,6 @@ fi
 for cidr in "${EXTRA_EXCLUDES[@]+"${EXTRA_EXCLUDES[@]}"}"; do
   append_unique EXCLUDED_SUBNETS "$cidr"
 done
-
-# Normalize and validate split-DNS domains (e.g. "*.boehringer.com" -> "boehringer.com")
-declare -a NORMALIZED_DOMAINS=()
-declare -a ROUTING_DOMAINS=()
-if [[ "$DNS_MODE" == "split" ]]; then
-  for d in "${DOMAINS[@]}"; do
-    norm="$(ts_normalize_split_domain "$d")" || ts_die "Invalid split-DNS domain: '$d'"
-    append_unique NORMALIZED_DOMAINS "$norm"
-    append_unique ROUTING_DOMAINS "~${norm}"
-  done
-  [[ ${#NORMALIZED_DOMAINS[@]} -gt 0 ]] || ts_die "At least one split-DNS domain is required (or pass --all-dns / --no-dns)."
-fi
 
 # ---------------------------------------------------------------------------
 # Assemble sshuttle command
@@ -452,10 +485,21 @@ fi
 # ---------------------------------------------------------------------------
 SPLIT_DNS_ACTIVE=false
 CLEANUP_DONE=false
+SSHUTTLE_PID=""
+
+forward_signal() {
+  local pid="$SSHUTTLE_PID"
+  SSHUTTLE_PID=""
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
 
 cleanup() {
   $CLEANUP_DONE && return 0
   CLEANUP_DONE=true
+  forward_signal
   echo ""
   if $SPLIT_DNS_ACTIVE; then
     teardown_split_dns
@@ -463,8 +507,9 @@ cleanup() {
   echo "✅ Teamspace VPN stopped."
 }
 trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'forward_signal; exit 130' INT
+trap 'forward_signal; exit 143' TERM
+trap 'forward_signal; exit 129' HUP
 
 if [[ "$DNS_MODE" == "split" ]]; then
   echo ""
@@ -479,15 +524,20 @@ if [[ "$DNS_MODE" == "split" ]]; then
 fi
 if $DOCKER_MODE; then
   echo "🐳 Docker/Podman bridge mode active (listening on 0.0.0.0). For bridge containers, pass: --dns ${DNS_TRIGGER_IP:-<vpc-dns-ip>}"
+  ts_warn "The sshuttle listener is bound on all interfaces; use this mode only on trusted networks."
 fi
 echo "👉 Press Ctrl+C to disconnect."
 echo ""
 
-# Run sshuttle in foreground (not exec) so Ctrl+C lets sshuttle clean up its
-# own nft/iptables rules first, then our EXIT trap tears down ts-dns0 cleanly.
+# Run sshuttle in the background and wait on it so INT/TERM/HUP traps fire
+# immediately, forward SIGTERM to sshuttle (letting it clean up its nft/iptables
+# rules first), and then let our EXIT trap tear down ts-dns0 cleanly.
 set +e
-"${SSHUTTLE_CMD[@]}"
+"${SSHUTTLE_CMD[@]}" &
+SSHUTTLE_PID=$!
+wait "$SSHUTTLE_PID"
 SSHUTTLE_RC=$?
+SSHUTTLE_PID=""
 set -e
 
 # Exit code 130 (SIGINT) is a normal user disconnect.

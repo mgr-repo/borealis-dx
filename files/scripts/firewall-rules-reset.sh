@@ -99,7 +99,7 @@ if ! SNAPSHOT_DIR="$(sudo mktemp -d /run/firewalld-reset.XXXXXX)"; then
 fi
 sudo chmod 0700 "${SNAPSHOT_DIR}"
 
-if ! sudo cp -a --preserve=all /etc/firewalld "${SNAPSHOT_DIR}/firewalld"; then
+if ! sudo cp -a /etc/firewalld "${SNAPSHOT_DIR}/firewalld"; then
   echo "Error: Failed to snapshot /etc/firewalld for rollback. No changes were made." >&2
   exit 1
 fi
@@ -107,7 +107,10 @@ fi
 rollback_firewalld() {
   echo "Attempting to restore previous /etc/firewalld configuration..." >&2
   sudo find /etc/firewalld -mindepth 1 -maxdepth 1 -exec rm -rf {} + || true
-  sudo cp -a --preserve=all "${SNAPSHOT_DIR}/firewalld/." /etc/firewalld/ || true
+  if ! sudo cp -a "${SNAPSHOT_DIR}/firewalld/." /etc/firewalld/; then
+    echo "Error: Rollback copy failed; restore manually from: ${BACKUP_FILE}" >&2
+    return 1
+  fi
   sudo restorecon -RF /etc/firewalld >/dev/null 2>&1 || true
   if systemctl is-active --quiet firewalld.service; then
     sudo firewall-cmd --reload >/dev/null 2>&1 || true
@@ -132,6 +135,10 @@ apply_reset() {
     sudo install -m 0644 -o root -g root \
       /usr/etc/firewalld/firewalld-workstation.conf \
       /etc/firewalld/firewalld-workstation.conf
+  fi
+  if ! sudo test -f /etc/firewalld/firewalld-workstation.conf; then
+    echo "Error: /etc/firewalld/firewalld-workstation.conf is missing; cannot link firewalld.conf." >&2
+    return 1
   fi
   sudo ln -sfn firewalld-workstation.conf /etc/firewalld/firewalld.conf
   sudo restorecon -RF /etc/firewalld

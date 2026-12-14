@@ -3,21 +3,58 @@
 # Manages ONLY the dedicated dummy interface "ts-dns0" so real network interfaces
 # are never modified.
 
-set -euo pipefail
+set -Eeuo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 readonly IFACE="ts-dns0"
 readonly IFACE_ADDR="169.254.254.1/32"
 
+_TS_DNS_ROLLBACK_NEEDED=false
+
 die() { echo "❌ $*" >&2; exit 1; }
 
 validate_ipv4() {
-  local ip="$1"
-  [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local ip="${1:-}"
+  [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
   local o1=$((10#${BASH_REMATCH[1]}))
   local o2=$((10#${BASH_REMATCH[2]}))
   local o3=$((10#${BASH_REMATCH[3]}))
   local o4=$((10#${BASH_REMATCH[4]}))
-  (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 ))
+  (( o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 )) || return 1
+  # Reject unspecified (0.0.0.0/8), loopback (127.0.0.0/8), and multicast/reserved/broadcast (>= 224.0.0.0)
+  (( o1 != 0 && o1 != 127 && o1 < 224 ))
+}
+
+check_dns_ip_route_conflict() {
+  local dns_ip="$1"
+  local line
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ (^|[[:space:]])dev[[:space:]]+${IFACE}([[:space:]]|$) ]] && continue
+    die "Refusing to override existing host route for ${dns_ip}/32: ${line}"
+  done < <(ip -4 route show exact "${dns_ip}/32" 2>/dev/null || true)
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" == default* ]] && continue
+    [[ "$line" =~ (^|[[:space:]])dev[[:space:]]+${IFACE}([[:space:]]|$) ]] && continue
+    die "Refusing to route ${dns_ip}/32 via ${IFACE}: conflicts with existing link route (${line})"
+  done < <(ip -4 route show match "$dns_ip" scope link 2>/dev/null || true)
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ (^|[[:space:]])dev[[:space:]]+${IFACE}([[:space:]]|$) ]] && continue
+    die "Refusing to route ${dns_ip}/32 via ${IFACE}: conflicts with existing local route (${line})"
+  done < <(ip -4 route show table local match "$dns_ip" 2>/dev/null || true)
+}
+
+rollback_up() {
+  if [[ "$_TS_DNS_ROLLBACK_NEEDED" == true ]]; then
+    _TS_DNS_ROLLBACK_NEEDED=false
+    ip link del dev "$IFACE" 2>/dev/null || true
+  fi
 }
 
 normalize_domain() {
@@ -46,7 +83,16 @@ cmd_up() {
     routing_domains+=("$norm")
   done
 
+  check_dns_ip_route_conflict "$dns_ip"
+
   ip link del dev "$IFACE" 2>/dev/null || true
+
+  _TS_DNS_ROLLBACK_NEEDED=true
+  trap rollback_up ERR EXIT
+  trap 'rollback_up; exit 130' INT
+  trap 'rollback_up; exit 143' TERM
+  trap 'rollback_up; exit 129' HUP
+
   ip link add "$IFACE" type dummy
   ip addr add "$IFACE_ADDR" dev "$IFACE"
   ip link set "$IFACE" up
@@ -56,17 +102,27 @@ cmd_up() {
   # sshuttle's OUTPUT nat rule redirects UDP/53 (and TCP/53 if in routed CIDRs).
   ip route replace "${dns_ip}/32" dev "$IFACE"
 
-  # Wait briefly for systemd-resolved to register the new dummy link via netlink.
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    resolvectl status "$IFACE" >/dev/null 2>&1 && break
+  # Wait up to 3.0s for systemd-resolved to register the new dummy link via netlink.
+  local ready=false i
+  for ((i = 0; i < 30; i++)); do
+    if resolvectl status "$IFACE" >/dev/null 2>&1; then
+      ready=true
+      break
+    fi
     sleep 0.1
   done
+  if [[ "$ready" != true ]]; then
+    die "Timed out after 3.0s waiting for systemd-resolved to register interface ${IFACE}."
+  fi
 
   resolvectl dns "$IFACE" "$dns_ip"
   resolvectl domain "$IFACE" "${routing_domains[@]}"
   resolvectl default-route "$IFACE" false
   resolvectl dnssec "$IFACE" false
   resolvectl flush-caches
+
+  _TS_DNS_ROLLBACK_NEEDED=false
+  trap - ERR EXIT INT TERM HUP
 }
 
 cmd_down() {
