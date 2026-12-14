@@ -20,6 +20,7 @@ if [ -z "$cmd" ]; then
       *) echo "Invalid selection." ;;
     esac
   done
+  [[ -z "$cmd" ]] && exit 0
 fi
 
 UNIT_PATH="$HOME/.config/systemd/user/ssh-add.service"
@@ -28,13 +29,12 @@ SSH_DIR="$HOME/.ssh"
 # Filter private keys
 list_private_keys() {
   [[ -d "$SSH_DIR" ]] || return 0
-  find "$SSH_DIR" -maxdepth 1 -type f \
-    ! -name "*.pub" \
-    ! -name "known_hosts*" \
-    ! -name "config" \
-    ! -name "*.old" \
-    ! -name "*.bak" \
-    -perm -u+r
+  local f
+  while IFS= read -r -d '' f; do
+    if [[ -r "$f" ]] && grep -qE '^-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' "$f" 2>/dev/null; then
+      printf '%s\n' "$f"
+    fi
+  done < <(find "$SSH_DIR" -maxdepth 1 -type f -perm -u+r -print0 | sort -z)
 }
 
 select_keys() {
@@ -47,9 +47,23 @@ select_keys() {
     echo "" >&2
     mapfile -t selected < <(printf '%s\n' "${keys[@]}" | fzf -m --prompt="Select SSH keys > " || true)
   else
-    echo "Select SSH keys (enter numbers, empty line to finish):" >&2
-    select key in "${keys[@]}"; do
-      [[ -n "${key:-}" ]] && selected+=("$key")
+    echo "Select SSH keys (enter numbers one per line, empty line to finish):" >&2
+    local i input idx
+    local -A seen=()
+    for i in "${!keys[@]}"; do
+      printf '  %d) %s\n' "$((i + 1))" "${keys[$i]}" >&2
+    done
+    while IFS= read -rp "Key number (blank to finish): " input || [[ -n "$input" ]]; do
+      [[ -z "$input" ]] && break
+      if [[ "$input" =~ ^[0-9]+$ ]] && (( 10#$input >= 1 && 10#$input <= ${#keys[@]} )); then
+        idx=$((10#$input - 1))
+        if [[ -z "${seen[$idx]:-}" ]]; then
+          seen[$idx]=1
+          selected+=("${keys[$idx]}")
+        fi
+      else
+        echo "⚠️ Invalid selection: $input" >&2
+      fi
     done
   fi
 
@@ -101,6 +115,10 @@ case "$cmd" in
       exit 1
     fi
 
+    echo "▶ Ensuring ssh-agent.socket is enabled and active..."
+    systemctl --user enable --now ssh-agent.socket
+    export SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.socket}"
+
     echo "▶ Adding selected keys to agent:"
     for k in "${SELECTED_KEYS[@]}"; do
       echo "  + $k"
@@ -110,7 +128,11 @@ case "$cmd" in
     # Build ExecStart with all keys
     EXEC_START="/usr/bin/ssh-add"
     for k in "${SELECTED_KEYS[@]}"; do
-      EXEC_START+=" %h/.ssh/$(basename "$k")"
+      base="$(basename -- "$k")"
+      escaped_base="${base//\\/\\\\}"
+      escaped_base="${escaped_base//\"/\\\"}"
+      escaped_base="${escaped_base//%/%%}"
+      EXEC_START+=" \"%h/.ssh/${escaped_base}\""
     done
 
     cat > "$UNIT_PATH" <<UNIT

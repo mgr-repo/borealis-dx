@@ -133,6 +133,10 @@ apply_reset() {
       /usr/etc/firewalld/firewalld-workstation.conf \
       /etc/firewalld/firewalld-workstation.conf
   fi
+  if ! sudo test -f /etc/firewalld/firewalld-workstation.conf; then
+    echo "Error: /etc/firewalld/firewalld-workstation.conf is missing; cannot link firewalld.conf." >&2
+    return 1
+  fi
   sudo ln -sfn firewalld-workstation.conf /etc/firewalld/firewalld.conf
   sudo restorecon -RF /etc/firewalld
 }
