@@ -79,10 +79,11 @@ case "$cmd" in
       echo "✅ ssh-add.service is enabled"
 
       echo ""
-      if systemctl --user is-active ssh-agent.service >/dev/null 2>&1; then
-        echo "✅ ssh-agent.service is running"
+      # The agent is socket-activated, so the service may be idle until first use.
+      if systemctl --user is-active ssh-agent.socket >/dev/null 2>&1; then
+        echo "✅ ssh-agent.socket is active"
       else
-        echo "⚠ ssh-agent.service is not running"
+        echo "⚠ ssh-agent.socket is not active"
       fi
     else
       echo "⚠ ssh-add.service is not enabled"
@@ -123,6 +124,9 @@ case "$cmd" in
     for k in "${SELECTED_KEYS[@]}"; do
       echo "  + $k"
       ssh-add "$k"
+      if ! ssh-keygen -y -P '' -f "$k" >/dev/null 2>&1; then
+        echo "  ⚠ $k is passphrase-protected; ssh-add.service cannot prompt at login, so it will fail to load this key." >&2
+      fi
     done
 
     # Build ExecStart with all keys
@@ -135,7 +139,9 @@ case "$cmd" in
       EXEC_START+=" \"%h/.ssh/${escaped_base}\""
     done
 
-    cat > "$UNIT_PATH" <<UNIT
+    UNIT_TMP="$(mktemp "${UNIT_PATH}.XXXXXX")"
+    trap 'rm -f "${UNIT_TMP:-}"' EXIT
+    cat > "$UNIT_TMP" <<UNIT
 [Unit]
 Description=Add SSH keys to agent
 After=ssh-agent.socket
@@ -150,6 +156,8 @@ RemainAfterExit=yes
 [Install]
 WantedBy=default.target
 UNIT
+    chmod 0644 "$UNIT_TMP"
+    mv -f "$UNIT_TMP" "$UNIT_PATH"
 
     echo "▶ Reloading systemd user daemon and enabling service..."
     systemctl --user daemon-reload
@@ -162,9 +170,18 @@ UNIT
     echo "▶ Disabling ssh-add.service"
     systemctl --user disable --now ssh-add.service || true
 
-    if command -v ssh-add >/dev/null 2>&1; then
-      echo "▶ Removing all identities from ssh-agent"
-      ssh-add -D || true
+    # Remove only the keys this script configured; keys loaded manually stay.
+    if command -v ssh-add >/dev/null 2>&1 && [[ -f "$UNIT_PATH" ]]; then
+      exec_line="$(grep -m1 '^ExecStart=' "$UNIT_PATH" || true)"
+      while [[ "$exec_line" =~ \"%h/\.ssh/(([^\"\\]|\\.)*)\" ]]; do
+        name="${BASH_REMATCH[1]}"
+        exec_line="${exec_line#*"${BASH_REMATCH[0]}"}"
+        name="${name//\\\"/\"}"
+        name="${name//\\\\/\\}"
+        name="${name//%%/%}"
+        echo "▶ Removing $SSH_DIR/$name from ssh-agent"
+        ssh-add -d "$SSH_DIR/$name" 2>/dev/null || true
+      done
     fi
 
     echo "▶ Removing unit file"

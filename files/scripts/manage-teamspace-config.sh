@@ -136,8 +136,9 @@ ensure_managed_aws() {
     _names="$(printf '%s\n' "${_FOUND[@]}")"
 
     # Line-by-line INI section tracking (CRLF-safe, works without blank lines).
-    awk -v names="$_names" '
-      BEGIN { n = split(names, a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1; keep = 0 }
+    # Pass names via ENVIRON so awk does not interpret backslash escapes.
+    _TS_NAMES="$_names" awk '
+      BEGIN { n = split(ENVIRON["_TS_NAMES"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1; keep = 0 }
       { sub(/\r$/, "") }
       /^\[/ {
         keep = 0
@@ -152,8 +153,9 @@ ensure_managed_aws() {
       keep { print }
     ' "$TS_AWS_CONFIG" > "$_managed"
 
-    awk -v names="$_names" '
-      BEGIN { n = split(names, a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1; skip = 0 }
+    # Pass names via ENVIRON so awk does not interpret backslash escapes.
+    _TS_NAMES="$_names" awk '
+      BEGIN { n = split(ENVIRON["_TS_NAMES"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1; skip = 0 }
       { sub(/\r$/, "") }
       /^\[/ {
         skip = 0
@@ -587,9 +589,11 @@ EOF
             done
           elif [[ "$SEL" != "0" ]]; then
             local num _idx
-            for num in $SEL; do
+            local -a _nums=()
+            read -r -a _nums <<<"$SEL"
+            for num in "${_nums[@]+"${_nums[@]}"}"; do
               [[ "$num" =~ ^[0-9]+$ ]] || { ts_warn "Skipping invalid selection: $num"; continue; }
-              _idx=$((num - 1))
+              _idx=$((10#$num - 1))
               [[ "$_idx" -ge 0 && "$_idx" -lt ${#_EC2_IDS[@]} ]] || { ts_warn "$num out of range, skipping."; continue; }
               SELECTED_IDS+=("${_EC2_IDS[$_idx]}")
               SELECTED_NAMES+=("${_EC2_NAMES[$_idx]:-$PROFILE_NAME}")
@@ -768,7 +772,7 @@ cmd_sync() {
     local SELECTION="" INDEX
     read -rp "❯ Enter number: " SELECTION
     [[ "$SELECTION" =~ ^[0-9]+$ ]] || ts_die "Invalid selection."
-    INDEX=$((SELECTION - 1))
+    INDEX=$((10#$SELECTION - 1))
     [[ "$INDEX" -ge 0 && "$INDEX" -lt ${#PROFILES[@]} ]] || ts_die "Selection out of range."
     PROFILE_NAME="${PROFILES[$INDEX]}"
   fi
@@ -878,7 +882,7 @@ cmd_delete() {
     local SELECTION="" INDEX
     read -rp "❯ Enter number: " SELECTION
     [[ "$SELECTION" =~ ^[0-9]+$ ]] || ts_die "Invalid selection."
-    INDEX=$((SELECTION - 1))
+    INDEX=$((10#$SELECTION - 1))
     [[ "$INDEX" -ge 0 && "$INDEX" -lt ${#PROFILES[@]} ]] || ts_die "Selection out of range."
     PROFILE_NAME="${PROFILES[$INDEX]}"
   fi
@@ -895,6 +899,10 @@ cmd_delete() {
   # ── backup both config files upfront ─────────────────────────────────────
   ts_backup_file "$TS_AWS_CONFIG" 0600
   ts_backup_file "$TS_SSH_CONFIG" 0600
+
+  # Restore ~/.aws/config if the SSH step fails (see _cleanup).
+  _ROLLBACK_AWS_SNAPSHOT="$(_make_temp)"
+  cp "$TS_AWS_CONFIG" "$_ROLLBACK_AWS_SNAPSHOT"
 
   # ── .aws/config (managed block) ──────────────────────────────────────────
   local _aws_tmp
@@ -931,6 +939,8 @@ cmd_delete() {
   else
     echo "⚠️ No SSH host entry found for profile '${PROFILE_NAME}' — skipping SSH config."
   fi
+
+  _ROLLBACK_AWS_SNAPSHOT=""
 }
 
 # ── main ──────────────────────────────────────────────────────────────────────

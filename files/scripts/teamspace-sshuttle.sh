@@ -15,7 +15,7 @@ source "${SCRIPT_DIR}/teamspace-common.sh"
 
 readonly SPLIT_DNS_HELPER="${SCRIPT_DIR}/teamspace-split-dns.sh"
 readonly CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/teamspace-vpn/config"
-readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/teamspace-vpn.lock"
+readonly LOCK_FILE="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/teamspace-vpn.lock"
 readonly DNS_IFACE="ts-dns0"
 readonly DEFAULT_SPLIT_DOMAIN="*.boehringer.com"
 readonly FALLBACK_DNS_IP="100.64.250.53"
@@ -42,6 +42,7 @@ Options:
       --dns-ip <ip>        Override local split-DNS trigger IP (default: VPC base + 2)
       --to-ns <ip>         Override remote DNS server on EC2 (default: EC2 /etc/resolv.conf)
       --docker             Listen on 0.0.0.0:0 so Docker/Podman bridge containers can route
+                           (listener is reachable from all interfaces; trusted networks only)
   -N, --auto-nets          Also pass -N to sshuttle to import remote EC2 routes
   -m, --method <method>    sshuttle firewall method (default: nft, or auto)
   -v, --verbose            Increase sshuttle verbosity (repeatable)
@@ -327,6 +328,7 @@ fi
 # ---------------------------------------------------------------------------
 LOCK_FD=""
 if ! $DRY_RUN && command -v flock >/dev/null 2>&1; then
+  mkdir -p -m 0700 -- "$(dirname -- "$LOCK_FILE")"
   exec {LOCK_FD}>>"$LOCK_FILE"
   if ! flock -n "$LOCK_FD"; then
     existing_pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
@@ -522,6 +524,7 @@ if [[ "$DNS_MODE" == "split" ]]; then
 fi
 if $DOCKER_MODE; then
   echo "🐳 Docker/Podman bridge mode active (listening on 0.0.0.0). For bridge containers, pass: --dns ${DNS_TRIGGER_IP:-<vpc-dns-ip>}"
+  ts_warn "The sshuttle listener is bound on all interfaces; use this mode only on trusted networks."
 fi
 echo "👉 Press Ctrl+C to disconnect."
 echo ""

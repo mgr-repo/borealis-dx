@@ -109,6 +109,7 @@ ts_atomic_write_file() {
   local src_file="$2"
   local mode="${3:-0600}"
   local dir base tmp
+  target="$(readlink -f -- "$target")"
   dir="$(dirname -- "$target")"
   base="$(basename -- "$target")"
   mkdir -p "$dir"
@@ -167,6 +168,7 @@ ts_managed_replace() {
     return 1
   fi
   local dir tmp rc=0
+  file="$(readlink -f -- "$file")"
   dir="$(dirname -- "$file")"
   tmp="$(mktemp "${dir}/.$(basename -- "$file").XXXXXX")"
   awk -v b="$TS_MARKER_BEGIN" -v e="$TS_MARKER_END" -v cf="$content_file" '
@@ -267,6 +269,7 @@ ts_format_ssh_host_block() {
   local instance_id="$1"
   local label="$2"
   local profile="$3"
+  label="${label//[[:cntrl:]]/ }"
   printf '# %s\nHost %s\n    HostName %s\n    User ec2-user\n    ProxyCommand aws --profile %s ssm start-session --target %%h --document-name AWS-StartSSHSession --parameters portNumber=%%p\n\n' \
     "$label" "$instance_id" "$instance_id" "$profile"
 }
@@ -536,7 +539,7 @@ ts_select_profile_and_host() {
   if [[ -n "$profile_override" ]]; then
     local matched=false
     for p in "${unique_profiles[@]}"; do
-      if [[ "$p" == "$profile_override" ]]; then
+      if [[ "$p" == "$profile_override" || ( -z "$p" && "$profile_override" == "default" ) ]]; then
         matched=true
         selected_profile="$p"
         break
@@ -571,8 +574,8 @@ ts_select_profile_and_host() {
     done
     while true; do
       read -rp "Profile [1-${#unique_profiles[@]}]: " choice
-      if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#unique_profiles[@]} )); then
-        selected_profile="${unique_profiles[$((choice - 1))]}"
+      if [[ "$choice" =~ ^[0-9]+$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#unique_profiles[@]} )); then
+        selected_profile="${unique_profiles[$((10#$choice - 1))]}"
         break
       fi
       echo "⚠️  Invalid choice, try again."
@@ -623,8 +626,8 @@ ts_select_profile_and_host() {
     done
     while true; do
       read -rp "Host [1-${#filtered_hosts[@]}]: " choice
-      if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#filtered_hosts[@]} )); then
-        selected_idx=$((choice - 1))
+      if [[ "$choice" =~ ^[0-9]+$ ]] && (( 10#$choice >= 1 && 10#$choice <= ${#filtered_hosts[@]} )); then
+        selected_idx=$((10#$choice - 1))
         break
       fi
       echo "⚠️  Invalid choice, try again."
@@ -637,7 +640,7 @@ ts_select_profile_and_host() {
   TS_USER="${filtered_users[$selected_idx]}"
   TS_LABEL="${filtered_labels[$selected_idx]}"
 
-  if [[ "$TS_HOSTNAME" =~ ^i-[a-z0-9]+$ ]]; then
+  if ts_validate_instance_id "$TS_HOSTNAME"; then
     TS_INSTANCE_REF="$TS_HOSTNAME"
   else
     TS_INSTANCE_REF="$TS_HOST"
@@ -766,7 +769,7 @@ ts_ensure_instance_running() {
 
   echo "🔍 Resolving instance: $instance_ref (region: $region)"
 
-  if [[ "$instance_ref" =~ ^i-[a-z0-9]+$ ]]; then
+  if ts_validate_instance_id "$instance_ref"; then
     describe_args=(--instance-ids "$instance_ref")
   else
     describe_args=(--filters "Name=tag:Name,Values=$instance_ref" "Name=instance-state-name,Values=pending,running,stopping,stopped")
