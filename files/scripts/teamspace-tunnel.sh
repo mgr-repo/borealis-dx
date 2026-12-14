@@ -30,7 +30,7 @@ Example alias:
 EOF
 }
 
-OPT_PROFILE="${AWS_PROFILE:-}"
+OPT_PROFILE=""
 OPT_HOST=""
 LOCAL_PORT=""
 TARGET_HOST=""
@@ -84,6 +84,8 @@ if [[ ${#POSITIONALS[@]} -gt 0 ]]; then
   TARGET_PORT="${POSITIONALS[3]}"
   if [[ ${#POSITIONALS[@]} -eq 5 ]]; then
     OPT_PROFILE="${POSITIONALS[4]}"
+  else
+    OPT_PROFILE="${AWS_PROFILE:-}"
   fi
 fi
 

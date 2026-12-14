@@ -16,7 +16,7 @@ die() { echo "❌ $*" >&2; exit 1; }
 
 validate_ipv4() {
   local ip="${1:-}"
-  [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
   local o1=$((10#${BASH_REMATCH[1]}))
   local o2=$((10#${BASH_REMATCH[2]}))
   local o3=$((10#${BASH_REMATCH[3]}))
@@ -89,6 +89,9 @@ cmd_up() {
 
   _TS_DNS_ROLLBACK_NEEDED=true
   trap rollback_up ERR EXIT
+  trap 'rollback_up; exit 130' INT
+  trap 'rollback_up; exit 143' TERM
+  trap 'rollback_up; exit 129' HUP
 
   ip link add "$IFACE" type dummy
   ip addr add "$IFACE_ADDR" dev "$IFACE"
@@ -119,7 +122,7 @@ cmd_up() {
   resolvectl flush-caches
 
   _TS_DNS_ROLLBACK_NEEDED=false
-  trap - ERR EXIT
+  trap - ERR EXIT INT TERM HUP
 }
 
 cmd_down() {

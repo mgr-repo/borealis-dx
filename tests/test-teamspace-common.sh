@@ -41,7 +41,11 @@ assert_rc "invalid port 70000" 1 ts_validate_port "70000"
 assert_rc "invalid port alpha" 1 ts_validate_port "abc"
 
 assert_rc "valid ipv4" 0 ts_validate_ipv4 "10.120.0.2"
+assert_rc "valid ipv4 with single zero octets" 0 ts_validate_ipv4 "0.0.0.0"
 assert_rc "invalid ipv4 octet" 1 ts_validate_ipv4 "10.120.0.256"
+assert_rc "invalid ipv4 leading zero octet (octal ambiguity)" 1 ts_validate_ipv4 "010.0.0.1"
+assert_rc "invalid ipv4 double zero octet" 1 ts_validate_ipv4 "10.00.0.1"
+assert_rc "invalid ipv4 trailing leading-zero octet" 1 ts_validate_ipv4 "10.0.0.01"
 
 assert_rc "valid cidr" 0 ts_validate_cidr "10.120.0.0/16"
 assert_rc "invalid cidr prefix" 1 ts_validate_cidr "10.120.0.0/33"

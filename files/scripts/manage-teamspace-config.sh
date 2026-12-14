@@ -44,10 +44,12 @@ check_aws_dependencies() {
 
 _profile_exists_in_managed() {
   local target="$1"
-  local _p
+  local _raw _p
+  _raw="$(ts_list_managed_profiles "$TS_AWS_CONFIG")" || exit 1
+  [[ -n "$_raw" ]] || return 1
   while IFS= read -r _p; do
     [[ "$_p" == "$target" ]] && return 0
-  done < <(ts_list_managed_profiles "$TS_AWS_CONFIG")
+  done <<<"$_raw"
   return 1
 }
 
@@ -661,7 +663,12 @@ cmd_show() {
   ensure_managed_ssh
   echo "=== Existing Teamspace profiles ==="
 
-  mapfile -t PROFILES < <(ts_list_managed_profiles "$TS_AWS_CONFIG")
+  local _raw_profiles
+  _raw_profiles="$(ts_list_managed_profiles "$TS_AWS_CONFIG")"
+  local -a PROFILES=()
+  if [[ -n "$_raw_profiles" ]]; then
+    mapfile -t PROFILES <<<"$_raw_profiles"
+  fi
 
   if [[ -n "$OPT_PROFILE" ]]; then
     if ! _profile_exists_in_managed "$OPT_PROFILE"; then
@@ -675,11 +682,15 @@ cmd_show() {
     return 0
   fi
 
-  local PROFILE ACCOUNT_ID _hl _hid _hlabel _item _instance_summary
+  local PROFILE ACCOUNT_ID _hl _hid _hlabel _item _instance_summary _raw_hosts
   local -a _host_lines=()
   for PROFILE in "${PROFILES[@]}"; do
     ACCOUNT_ID="$(ts_extract_aws_profile_field "$PROFILE" "sso_account_id" "$TS_AWS_CONFIG")"
-    mapfile -t _host_lines < <(ts_extract_ssh_hosts_for_profile "$PROFILE" "$TS_SSH_CONFIG")
+    _raw_hosts="$(ts_extract_ssh_hosts_for_profile "$PROFILE" "$TS_SSH_CONFIG")"
+    _host_lines=()
+    if [[ -n "$_raw_hosts" ]]; then
+      mapfile -t _host_lines <<<"$_raw_hosts"
+    fi
     _instance_summary=""
     for _hl in "${_host_lines[@]+"${_host_lines[@]}"}"; do
       [[ -z "$_hl" ]] && continue
@@ -724,9 +735,17 @@ cmd_sync() {
   ensure_managed_ssh
   echo "=== Sync Teamspace instances ==="
 
-  mapfile -t PROFILES < <(ts_list_managed_profiles "$TS_AWS_CONFIG")
+  local _raw_profiles
+  _raw_profiles="$(ts_list_managed_profiles "$TS_AWS_CONFIG")"
+  local -a PROFILES=()
+  if [[ -n "$_raw_profiles" ]]; then
+    mapfile -t PROFILES <<<"$_raw_profiles"
+  fi
 
   if [[ ${#PROFILES[@]} -eq 0 ]]; then
+    if [[ -n "$OPT_PROFILE" ]]; then
+      ts_die "Profile '${OPT_PROFILE}' not found in ${TS_AWS_CONFIG}."
+    fi
     echo "⚠️ No Teamspace profiles found."
     return 0
   fi
@@ -827,9 +846,17 @@ cmd_delete() {
   ensure_managed_ssh
   echo "=== Delete Teamspace profile ==="
 
-  mapfile -t PROFILES < <(ts_list_managed_profiles "$TS_AWS_CONFIG")
+  local _raw_profiles
+  _raw_profiles="$(ts_list_managed_profiles "$TS_AWS_CONFIG")"
+  local -a PROFILES=()
+  if [[ -n "$_raw_profiles" ]]; then
+    mapfile -t PROFILES <<<"$_raw_profiles"
+  fi
 
   if [[ ${#PROFILES[@]} -eq 0 ]]; then
+    if [[ -n "$OPT_PROFILE" ]]; then
+      ts_die "Profile '${OPT_PROFILE}' not found in ${TS_AWS_CONFIG}."
+    fi
     echo "⚠️ No removable profiles found in ${TS_AWS_CONFIG}."
     return 0
   fi

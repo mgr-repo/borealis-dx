@@ -135,4 +135,24 @@ grep -q "Unknown option" <<<"$bad_opt_out" || { echo "FAIL: unknown option messa
 grep -q "requires an argument" <<<"$missing_arg_out" || { echo "FAIL: missing arg message mismatch: $missing_arg_out" >&2; exit 1; }
 [[ ! -s "$LOG_FILE" ]] || { echo "FAIL: error cases triggered AWS calls: $(cat "$LOG_FILE")" >&2; exit 1; }
 
+# 7. Exported AWS_PROFILE must not break -H <alias> resolution via ~/.ssh/config
+mkdir -p "$TEST_DIR/alias-home/.ssh"
+cat > "$TEST_DIR/alias-home/.ssh/config" <<'EOF'
+# Friendly Bastion
+Host bastion-dev
+    HostName i-0123456789abcdef0
+    User ec2-user
+    ProxyCommand aws --profile TeamDev ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
+EOF
+
+: > "$LOG_FILE"
+HOME="$TEST_DIR/alias-home" AWS_PROFILE="unrelated-profile" PATH="$MOCK_BIN:$PATH" \
+  "$SCRIPT" -H bastion-dev -l 15432 -t pgdb.internal -P 5432 </dev/null
+grep -q -- "--profile TeamDev" "$LOG_FILE" \
+  || { echo "FAIL: -H alias did not resolve profile TeamDev from ~/.ssh/config when AWS_PROFILE was exported: $(cat "$LOG_FILE")" >&2; exit 1; }
+! grep -q -- "--profile unrelated-profile" "$LOG_FILE" \
+  || { echo "FAIL: ambient AWS_PROFILE leaked into -H alias resolution: $(cat "$LOG_FILE")" >&2; exit 1; }
+grep -q -- "--target i-0123456789abcdef0" "$LOG_FILE" \
+  || { echo "FAIL: -H alias did not resolve instance ID from ~/.ssh/config: $(cat "$LOG_FILE")" >&2; exit 1; }
+
 echo "PASS: teamspace-tunnel tests"

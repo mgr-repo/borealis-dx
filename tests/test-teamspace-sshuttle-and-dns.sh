@@ -179,10 +179,19 @@ grep -q "teamspace-split-dns.sh down" "$LOG_FILE" || { echo "FAIL: split-DNS tea
 grep -q 'PATH="/usr/sbin:/usr/bin:/sbin:/bin"' "$SPLIT_DNS_SCRIPT" \
   || { echo "FAIL: teamspace-split-dns.sh does not pin safe PATH" >&2; exit 1; }
 
-for bad_ip in 0.0.0.0 0.1.2.3 127.0.0.1 127.0.0.53 224.0.0.1 240.0.0.1 255.255.255.255; do
+for bad_ip in 0.0.0.0 0.1.2.3 127.0.0.1 127.0.0.53 224.0.0.1 240.0.0.1 255.255.255.255 010.0.0.1 10.00.0.1 10.0.0.01; do
   ! "$SPLIT_DNS_SCRIPT" up "$bad_ip" boehringer.com 2>/dev/null \
-    || { echo "FAIL: split-dns accepted dangerous IP $bad_ip" >&2; exit 1; }
+    || { echo "FAIL: split-dns accepted dangerous or leading-zero IP $bad_ip" >&2; exit 1; }
 done
+
+grep -q "trap 'rollback_up; exit 130' INT" "$SPLIT_DNS_SCRIPT" \
+  || { echo "FAIL: teamspace-split-dns.sh missing INT rollback trap" >&2; exit 1; }
+grep -q "trap 'rollback_up; exit 143' TERM" "$SPLIT_DNS_SCRIPT" \
+  || { echo "FAIL: teamspace-split-dns.sh missing TERM rollback trap" >&2; exit 1; }
+grep -q "trap 'rollback_up; exit 129' HUP" "$SPLIT_DNS_SCRIPT" \
+  || { echo "FAIL: teamspace-split-dns.sh missing HUP rollback trap" >&2; exit 1; }
+grep -q "trap - ERR EXIT INT TERM HUP" "$SPLIT_DNS_SCRIPT" \
+  || { echo "FAIL: teamspace-split-dns.sh does not clear ERR EXIT INT TERM HUP traps" >&2; exit 1; }
 
 # If the host has a non-ts-dns0 local link IPv4 address, split-dns must reject it before modifying links
 if command -v ip >/dev/null 2>&1; then

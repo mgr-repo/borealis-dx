@@ -250,4 +250,59 @@ HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" TMPDIR="$SCRIPT_TMP" MOCK_SSO_TERM=1 \
 [[ -z "$(ls -A "$SCRIPT_TMP")" ]] \
   || { echo "FAIL: temp files leaked after SIGTERM during add: $(ls -A "$SCRIPT_TMP")" >&2; exit 1; }
 
+# 10. Malformed managed-block markers in ~/.aws/config (missing END marker) cause show, sync, and delete to exit non-zero
+MALFORMED_HOME="$TMPDIR/home-malformed"
+mkdir -p -m 0700 "$MALFORMED_HOME/.ssh" "$MALFORMED_HOME/.aws"
+cat > "$MALFORMED_HOME/.aws/config" <<'EOF'
+# BEGIN TEAMSPACE MANAGED
+[profile broken.prof]
+sso_account_id = 123456789012
+EOF
+cat > "$MALFORMED_HOME/.ssh/config" <<'EOF'
+# BEGIN TEAMSPACE MANAGED
+# END TEAMSPACE MANAGED
+EOF
+chmod 0600 "$MALFORMED_HOME/.aws/config" "$MALFORMED_HOME/.ssh/config"
+
+for bad_cmd in "show" "sync" "delete"; do
+  bad_rc=0
+  bad_out="$(HOME="$MALFORMED_HOME" PATH="$MOCK_BIN:$PATH" "$SCRIPT" "$bad_cmd" </dev/null 2>&1)" || bad_rc=$?
+  [[ "$bad_rc" -ne 0 ]] \
+    || { echo "FAIL: '$bad_cmd' exited 0 on malformed ~/.aws/config markers: $bad_out" >&2; exit 1; }
+  grep -q "Malformed managed block markers" <<<"$bad_out" \
+    || { echo "FAIL: '$bad_cmd' did not report malformed markers: $bad_out" >&2; exit 1; }
+done
+
+# 11. sync -p <name> and delete -p <name> --yes exit non-zero when zero managed profiles exist
+EMPTY_HOME="$TMPDIR/home-empty"
+mkdir -p -m 0700 "$EMPTY_HOME/.ssh" "$EMPTY_HOME/.aws"
+cat > "$EMPTY_HOME/.aws/config" <<'EOF'
+# BEGIN TEAMSPACE MANAGED
+# END TEAMSPACE MANAGED
+EOF
+cat > "$EMPTY_HOME/.ssh/config" <<'EOF'
+# BEGIN TEAMSPACE MANAGED
+# END TEAMSPACE MANAGED
+EOF
+chmod 0600 "$EMPTY_HOME/.aws/config" "$EMPTY_HOME/.ssh/config"
+
+sync_missing_rc=0
+sync_missing_out="$(HOME="$EMPTY_HOME" PATH="$MOCK_BIN:$PATH" "$SCRIPT" sync -p missing </dev/null 2>&1)" || sync_missing_rc=$?
+[[ "$sync_missing_rc" -ne 0 ]] \
+  || { echo "FAIL: sync -p missing exited 0 with zero managed profiles: $sync_missing_out" >&2; exit 1; }
+grep -q "Profile 'missing' not found" <<<"$sync_missing_out" \
+  || { echo "FAIL: sync -p missing unexpected message: $sync_missing_out" >&2; exit 1; }
+
+del_missing_rc=0
+del_missing_out="$(HOME="$EMPTY_HOME" PATH="$MOCK_BIN:$PATH" "$SCRIPT" delete -p missing --yes </dev/null 2>&1)" || del_missing_rc=$?
+[[ "$del_missing_rc" -ne 0 ]] \
+  || { echo "FAIL: delete -p missing --yes exited 0 with zero managed profiles: $del_missing_out" >&2; exit 1; }
+grep -q "Profile 'missing' not found" <<<"$del_missing_out" \
+  || { echo "FAIL: delete -p missing --yes unexpected message: $del_missing_out" >&2; exit 1; }
+
+# Interactive/no-flag invocations with zero profiles still exit 0 with friendly message
+HOME="$EMPTY_HOME" PATH="$MOCK_BIN:$PATH" "$SCRIPT" show </dev/null >/dev/null
+HOME="$EMPTY_HOME" PATH="$MOCK_BIN:$PATH" "$SCRIPT" sync </dev/null >/dev/null
+HOME="$EMPTY_HOME" PATH="$MOCK_BIN:$PATH" "$SCRIPT" delete </dev/null >/dev/null
+
 echo "PASS: manage-teamspace-config tests"
