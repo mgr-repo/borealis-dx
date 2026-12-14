@@ -13,25 +13,27 @@ DEFAULT_SSO_URL="https://d-936706e69b.awsapps.com/start"
 
 # ── temp files & rollback trap ───────────────────────────────────────────────
 
-declare -a _TEMP_FILES=()
-_make_temp() {
-  local f
-  f="$(mktemp)"
-  _TEMP_FILES+=("$f")
-  printf '%s\n' "$f"
-}
-
+_WORK_DIR=""
 _ROLLBACK_AWS_SNAPSHOT=""
 _cleanup() {
   if [[ -n "$_ROLLBACK_AWS_SNAPSHOT" && -f "$_ROLLBACK_AWS_SNAPSHOT" ]]; then
     ts_atomic_write_file "$TS_AWS_CONFIG" "$_ROLLBACK_AWS_SNAPSHOT" 0600 2>/dev/null || true
+    _ROLLBACK_AWS_SNAPSHOT=""
   fi
-  local f
-  for f in "${_TEMP_FILES[@]+"${_TEMP_FILES[@]}"}"; do
-    rm -f "$f"
-  done
+  if [[ -n "$_WORK_DIR" && -d "$_WORK_DIR" ]]; then
+    rm -rf -- "$_WORK_DIR"
+  fi
 }
 trap _cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+_WORK_DIR="$(mktemp -d)"
+chmod 0700 "$_WORK_DIR"
+_make_temp() {
+  mktemp "${_WORK_DIR}/tmp.XXXXXX"
+}
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 

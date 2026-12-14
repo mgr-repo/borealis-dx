@@ -20,10 +20,24 @@ EOF
 cat > "$MOCK_BIN/aws" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$*" == *"sts get-caller-identity"* ]]; then
+  if [[ "${MOCK_SSO_TERM:-0}" == "1" ]]; then
+    echo "Token has expired" >&2
+    exit 255
+  fi
   echo '{"Account":"123456789012"}'
   exit 0
 fi
+if [[ "$*" == *"configure get sso_session"* ]]; then
+  if [[ "${MOCK_SSO_TERM:-0}" == "1" ]]; then
+    echo "term.prof"
+    exit 0
+  fi
+fi
 if [[ "$*" == *"sso login"* ]]; then
+  if [[ "${MOCK_SSO_TERM:-0}" == "1" ]]; then
+    kill -TERM "$PPID"
+    exit 0
+  fi
   exit 0
 fi
 if [[ "$*" == *"ec2 describe-instances"* ]]; then
@@ -192,5 +206,48 @@ grep -qF "[default]" "$TEST_HOME2/.aws/config" || { echo "FAIL: default profile 
   || { echo "FAIL: unknown add flag was accepted" >&2; exit 1; }
 ! HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" "$SCRIPT" boguscmd </dev/null 2>/dev/null \
   || { echo "FAIL: unknown subcommand was accepted" >&2; exit 1; }
+
+# 8. Dedicated TMPDIR must be completely empty after both successful and failed runs (no leaked temp files)
+SCRIPT_TMP="$TMPDIR/script-tmp"
+mkdir -p "$SCRIPT_TMP"
+
+HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" TMPDIR="$SCRIPT_TMP" \
+  "$SCRIPT" add -p clean.ok -a 123456789012 --all-instances </dev/null
+[[ -z "$(ls -A "$SCRIPT_TMP")" ]] \
+  || { echo "FAIL: temp files leaked after successful add: $(ls -A "$SCRIPT_TMP")" >&2; exit 1; }
+
+HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" TMPDIR="$SCRIPT_TMP" \
+  "$SCRIPT" sync -p clean.ok </dev/null
+[[ -z "$(ls -A "$SCRIPT_TMP")" ]] \
+  || { echo "FAIL: temp files leaked after successful sync: $(ls -A "$SCRIPT_TMP")" >&2; exit 1; }
+
+! HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" TMPDIR="$SCRIPT_TMP" MOCK_EC2_FAIL=1 \
+  "$SCRIPT" add -p clean.fail -a 123456789012 --all-instances </dev/null 2>/dev/null \
+  || { echo "FAIL: add --all-instances unexpectedly succeeded under MOCK_EC2_FAIL=1" >&2; exit 1; }
+[[ -z "$(ls -A "$SCRIPT_TMP")" ]] \
+  || { echo "FAIL: temp files leaked after failed add: $(ls -A "$SCRIPT_TMP")" >&2; exit 1; }
+
+HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" TMPDIR="$SCRIPT_TMP" \
+  "$SCRIPT" delete -p clean.ok --yes </dev/null
+[[ -z "$(ls -A "$SCRIPT_TMP")" ]] \
+  || { echo "FAIL: temp files leaked after successful delete: $(ls -A "$SCRIPT_TMP")" >&2; exit 1; }
+
+# 9. SIGTERM during cmd_add (e.g. during aws sso login) triggers _cleanup, rolls back ~/.aws/config, and leaves SCRIPT_TMP empty
+pre_term_aws="$(cat "$TEST_HOME2/.aws/config")"
+term_rc=0
+HOME="$TEST_HOME2" PATH="$MOCK_BIN:$PATH" TMPDIR="$SCRIPT_TMP" MOCK_SSO_TERM=1 \
+  "$SCRIPT" add -p term.prof -a 123456789012 --all-instances </dev/null >/dev/null 2>&1 || term_rc=$?
+[[ "$term_rc" -eq 143 ]] \
+  || { echo "FAIL: expected exit code 143 on SIGTERM, got $term_rc" >&2; exit 1; }
+! grep -qF "[profile term.prof]" "$TEST_HOME2/.aws/config" \
+  || { echo "FAIL: orphan profile term.prof left in ~/.aws/config after SIGTERM" >&2; exit 1; }
+! grep -qF "[sso-session term.prof]" "$TEST_HOME2/.aws/config" \
+  || { echo "FAIL: orphan sso-session term.prof left in ~/.aws/config after SIGTERM" >&2; exit 1; }
+[[ "$(cat "$TEST_HOME2/.aws/config")" == "$pre_term_aws" ]] \
+  || { echo "FAIL: ~/.aws/config was not restored to pre-add contents after SIGTERM" >&2; exit 1; }
+[[ "$(stat -c '%a' "$TEST_HOME2/.aws/config")" == "600" ]] \
+  || { echo "FAIL: ~/.aws/config mode changed after SIGTERM rollback" >&2; exit 1; }
+[[ -z "$(ls -A "$SCRIPT_TMP")" ]] \
+  || { echo "FAIL: temp files leaked after SIGTERM during add: $(ls -A "$SCRIPT_TMP")" >&2; exit 1; }
 
 echo "PASS: manage-teamspace-config tests"
