@@ -20,5 +20,4 @@ install -Dm0755 /ctx/files/scripts/teamspace-connect-ssh.sh /usr/share/ublue-os/
 install -Dm0755 /ctx/files/scripts/teamspace-tunnel.sh /usr/share/ublue-os/just/scripts/teamspace-tunnel.sh
 install -Dm0644 /ctx/files/scripts/teamspace-common.sh /usr/share/ublue-os/just/scripts/teamspace-common.sh
 install -Dm0755 /ctx/files/scripts/teamspace-split-dns.sh /usr/share/ublue-os/just/scripts/teamspace-split-dns.sh
-install -Dm0755 /ctx/files/scripts/teamspace-forward.sh /usr/share/ublue-os/just/scripts/teamspace-forward.sh
 install -Dm0755 /ctx/files/scripts/teamspace-sshuttle.sh /usr/share/ublue-os/just/scripts/teamspace-sshuttle.sh
